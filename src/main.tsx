@@ -109,10 +109,11 @@ function Shell() {
   paperRef.current = paper;
 
   // Poll live mainnet prices (no wallet needed) + auto-liquidate breached positions.
+  // fetchMarkets manages its own RPC fallback chain (see lib/drift.ts).
   const refresh = useCallback(async () => {
     if (document.hidden) return;
     try {
-      const ms = await fetchMarkets(connection);
+      const ms = await fetchMarkets();
       setMarkets(ms);
       setMarketsErr('');
       const { account, liquidated } = liquidatePaperPositions(paperRef.current, ms);
@@ -125,7 +126,7 @@ function Shell() {
     } catch {
       setMarketsErr('Could not reach Solana mainnet — retrying…');
     }
-  }, [connection, showToast]);
+  }, [showToast]);
 
   useEffect(() => {
     refresh();

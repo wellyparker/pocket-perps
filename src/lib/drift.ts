@@ -28,6 +28,90 @@ import { Connection, PublicKey } from '@solana/web3.js';
 import { getAssociatedTokenAddress } from '@solana/spl-token';
 
 export const MAINNET_RPC = 'https://api.mainnet-beta.solana.com';
+
+// Public RPC fallback chain for the market read. api.mainnet-beta.solana.com
+// rate-limits aggressively (429, and 403 for browser requests once limited) —
+// a single IP doing our PoCs + warm daemons hit the limit on 4 Dec 2026.
+// The light read only needs getAccountInfo, which publicnode and GenesysGo
+// both serve without a key (publicnode blocks getProgramAccounts, which we
+// never call). No private keys here: these are public endpoints, safe to
+// ship in a client-side demo.
+export const RPC_ENDPOINTS = [
+  MAINNET_RPC,
+  'https://solana-rpc.publicnode.com',
+  'https://ssc-dao.genesysgo.net',
+];
+
+const connectionCache = new Map<string, Connection>();
+let healthyEndpointIdx = 0;
+
+function getConnection(endpoint: string): Connection {
+  let conn = connectionCache.get(endpoint);
+  if (!conn) {
+    conn = new Connection(endpoint, 'confirmed');
+    connectionCache.set(endpoint, conn);
+  }
+  return conn;
+}
+
+/** Try each RPC endpoint in turn (starting from the last healthy one) and
+ *  return the first that yields at least one live price. Throws if all fail. */
+async function fetchMarketsFromEndpoints(): Promise<MarketInfo[]> {
+  const order = RPC_ENDPOINTS.map((_, i) => (healthyEndpointIdx + i) % RPC_ENDPOINTS.length);
+  let lastError: unknown = null;
+  for (const idx of order) {
+    try {
+      const markets = await readMarkets(getConnection(RPC_ENDPOINTS[idx]));
+      if (markets.some((m) => m.price > 0)) {
+        healthyEndpointIdx = idx;
+        return markets;
+      }
+      lastError = new Error(`no live price from ${RPC_ENDPOINTS[idx]}`);
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw lastError ?? new Error('all RPC endpoints failed');
+}
+
+export async function fetchMarkets(_connection?: Connection): Promise<MarketInfo[]> {
+  return fetchMarketsFromEndpoints();
+}
+
+async function readMarkets(connection: Connection): Promise<MarketInfo[]> {
+  const programId = getProgramId();
+  const lazer = new PythLazerClient(connection);
+  const out: MarketInfo[] = [];
+  for (const tm of TRADE_MARKETS) {
+    let price = 0;
+    let maintMargin = 0.05;
+    let active = false;
+    try {
+      const pda = getPerpMarketPublicKeySync(programId, tm.index);
+      const info = await connection.getAccountInfo(pda);
+      let oracle: PublicKey | null = null;
+      if (info && info.data && info.data.length >= OFF_MARKET_INDEX + 2) {
+        const data = Buffer.from(info.data);
+        const idx = data.readUInt16LE(OFF_MARKET_INDEX);
+        if (idx === tm.index) {
+          oracle = new PublicKey(data.subarray(OFF_ORACLE, OFF_ORACLE + 32));
+          const mm = data.readUInt32LE(OFF_MAINT_MARGIN);
+          if (mm > 0 && mm < 10000) maintMargin = mm / 10000;
+        }
+      }
+      if (!oracle) oracle = getConfigOracle(tm.index);
+      if (oracle) {
+        const oracleData = await lazer.getOraclePriceData(oracle);
+        price = convertToNumber(oracleData.price, PRICE_PRECISION);
+        active = price > 0;
+      }
+    } catch {
+      // transient RPC hiccup — next poll retries; keep last known values in UI
+    }
+    out.push({ index: tm.index, symbol: tm.symbol, name: tm.name, price, maintMargin, active });
+  }
+  return out;
+}
 export const USDC_MAINNET_MINT = new PublicKey('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
 
 // Perp-market account raw layout (mainnet, 1216 bytes incl. 8-byte discriminator).
@@ -79,41 +163,6 @@ function getConfigOracle(marketIndex: number): PublicKey | null {
     }
   }
   return cachedOracles.get(marketIndex) ?? null;
-}
-
-export async function fetchMarkets(connection: Connection): Promise<MarketInfo[]> {
-  const programId = getProgramId();
-  const lazer = new PythLazerClient(connection);
-  const out: MarketInfo[] = [];
-  for (const tm of TRADE_MARKETS) {
-    let price = 0;
-    let maintMargin = 0.05;
-    let active = false;
-    try {
-      const pda = getPerpMarketPublicKeySync(programId, tm.index);
-      const info = await connection.getAccountInfo(pda);
-      let oracle: PublicKey | null = null;
-      if (info && info.data && info.data.length >= OFF_MARKET_INDEX + 2) {
-        const data = Buffer.from(info.data);
-        const idx = data.readUInt16LE(OFF_MARKET_INDEX);
-        if (idx === tm.index) {
-          oracle = new PublicKey(data.subarray(OFF_ORACLE, OFF_ORACLE + 32));
-          const mm = data.readUInt32LE(OFF_MAINT_MARGIN);
-          if (mm > 0 && mm < 10000) maintMargin = mm / 10000;
-        }
-      }
-      if (!oracle) oracle = getConfigOracle(tm.index);
-      if (oracle) {
-        const oracleData = await lazer.getOraclePriceData(oracle);
-        price = convertToNumber(oracleData.price, PRICE_PRECISION);
-        active = price > 0;
-      }
-    } catch {
-      // transient RPC hiccup — next poll retries; keep last known values in UI
-    }
-    out.push({ index: tm.index, symbol: tm.symbol, name: tm.name, price, maintMargin, active });
-  }
-  return out;
 }
 
 /** Read-only mainnet wallet balances (optional wallet section). No signing. */
