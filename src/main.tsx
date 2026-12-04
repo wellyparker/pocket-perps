@@ -4,7 +4,9 @@
 // No real money moves in this demo. Real execution is an optional link-out to
 // drift.trade for users who connect their own wallet.
 import './polyfills';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import './index.css';
+import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
 import { PublicKey } from '@solana/web3.js';
 import {
   ConnectionProvider,
@@ -445,3 +447,9 @@ function Shell() {
     </div>
   );
 }
+
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+);
