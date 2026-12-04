@@ -192,15 +192,15 @@ function Shell() {
   return (
     <div className="mx-auto flex min-h-full w-full max-w-md flex-col bg-zinc-950 px-4 pb-10 text-zinc-50">
       {/* Header */}
-      <header className="flex items-center justify-between pt-4">
-        <div>
+      <header className="flex items-start justify-between gap-2 pt-4">
+        <div className="min-w-0 flex-1">
           <h1 className="text-xl font-black tracking-tight">Pocket Perps</h1>
           <p className="text-[11px] text-zinc-400">
             Drift perps, made for your phone · <span className="text-emerald-400">Mainnet · live prices</span> ·{' '}
             <span className="font-bold text-amber-400">PAPER TRADING</span>
           </p>
         </div>
-        <WalletMultiButton className="!rounded-xl !bg-zinc-800 !text-sm" />
+        <WalletMultiButton className="!shrink-0 !whitespace-nowrap !rounded-xl !bg-zinc-800 !px-3 !py-2 !text-xs" />
       </header>
 
       {/* What this is */}
