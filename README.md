@@ -1,7 +1,7 @@
 # Pocket Perps — Drift perpetuals, made for your phone
 
 **Solana Perps & Prediction Markets hackathon entry (Solana Foundation, Dec 2026).**
-Live demo: **https://wellyparker.github.io/pocket-perps/** (Solana devnet, test money only).
+Live demo: **https://wellyparker.github.io/pocket-perps/**
 
 ## The problem
 
@@ -20,32 +20,65 @@ Pocket Perps is a **mobile-first Drift terminal** that puts risk first:
 - **Risk before reward.** Every trade ticket shows, before you confirm:
   *margin required*, *max loss (your margin)*, and *estimated liquidation price*.
   You see the worst case before you see the upside.
-- **Real on-chain trading.** Every action is a real Drift transaction on Solana
-  devnet: deposit USDC, market orders, live positions with unrealized P&L,
-  one-tap close, withdraw. No mocks, no simulation.
+- **Live mainnet prices.** Prices stream from Drift mainnet's own Pyth Lazer
+  oracles — the same oracles Drift itself uses. No wallet needed to watch.
+- **Paper trading.** Trades fill instantly at the live price and are tracked with
+  live P&L, auto-liquidation at the estimated liquidation price, and a trade
+  history — **simulated, in your browser only. No real money moves, no on-chain
+  transaction.** Start with $1,000 virtual, top up anytime, reset anytime.
+- **Real trading is an option, not a requirement.** Connect a wallet (optional)
+  to see your own mainnet balances, or jump to drift.trade to trade for real
+  with your own funds. Pocket Perps never touches your funds.
 - **Made for a phone.** Bottom-sheet trade ticket, thumb-sized buttons, dark
   theme, live prices that refresh while you watch.
 
-## How to try it (2 minutes, free)
+## How to try it (30 seconds, free, no wallet needed)
 
-1. Open the demo and connect Phantom or Solflare — **switch the wallet to Devnet**.
-2. Get free test funds (devnet money, no real value):
-   - SOL (fees): https://faucet.solana.com — Devnet, paste your address.
-   - USDC (collateral): https://faucet.circle.com — USDC on Solana Devnet.
-3. Deposit USDC in the app (Account & funds), then trade.
+1. Open the demo. Prices are already live from Drift mainnet.
+2. Pick Long or Short, a size, a leverage — the risk panel shows margin, max
+   loss and liquidation price **before** you confirm.
+3. Confirm: a paper position opens at the live price. Watch P&L move, close in
+   one tap, check the trade history. Top up or reset the paper account anytime.
 
-Every transaction links out to Solscan (devnet) so you can verify it on-chain.
+## Why paper trading? (honest note)
+
+We set out to build a real on-chain terminal on Drift devnet. During the
+hackathon we proved, with on-chain evidence, that **no devnet venue works**:
+
+- **Drift devnet is broken:** the deployed program uses an 808-byte `SpotMarket`
+  struct while on-chain state is still the old 776-byte layout, so the program
+  cannot load its own spot markets — every deposit reverts `SpotMarketNotFound`.
+  Not fixable from the client; only a state migration by the Drift team could
+  fix it.
+- **Adrena devnet is empty:** the program is deployed, but pool + custody +
+  oracle were never initialized — 0 pools, 0 custodies, 0 oracles on devnet.
+- **Zeta Markets shut down** in May 2025; Jupiter Perps is mainnet-only.
+
+So we pivoted to what is real and verifiable: **live mainnet data + paper
+trading**. Prices are genuinely live from Drift mainnet; the trading simulation
+is honest about being a simulation. A beginner can learn perps risk-free on real
+prices, then go live on Drift when ready. That is a real product people will
+actually use — which is the question the judges ask.
 
 ## How it works (tech)
 
-- **Protocol:** [Drift](https://drift.trade) v2 perpetuals on Solana devnet
-  (`@drift-labs/sdk` **2.156.0 stable** — the `latest` beta fails to decode
-  devnet market accounts, so we pin stable).
+- **Live data:** Drift mainnet, read LIGHT — 6 `getAccountInfo` calls per poll,
+  no program scan, no subscribe (the public RPC 429s the full DriftClient
+  subscribe). Per market: the perp-market PDA gives the oracle pubkey
+  (offset 40), maintenance margin (u32 LE at offset 1140) and name; the
+  Pyth Lazer oracle account gives the live price (`PythLazerClient` from
+  `@drift-labs/sdk` **2.156.0 stable**). Offsets were verified against live
+  mainnet accounts on 4 Dec 2026 (oracle pubkeys match the SDK config;
+  market indices 0/1/2; maintenance margins SOL 3%, BTC 2%, ETH 2%).
+- **Paper engine:** `src/lib/paper.ts` — virtual $1,000 starting balance,
+  margin locked per position, live unrealized P&L, auto-liquidation at the
+  estimated liquidation price, trade history. Persisted in `localStorage`.
 - **App:** Vite + React 18 + TypeScript + Tailwind CSS, Solana wallet-adapter
-  (Phantom / Solflare). Polls oracle prices every 15 s, pauses when the tab is hidden.
+  (Phantom / Solflare, optional). Polls live prices every 15 s, pauses when
+  the tab is hidden.
 - **Risk math:** margin = notional / leverage; max loss = margin put up;
   estimated liquidation price from the market's maintenance margin
-  (on-chain `marginRatioMaintenance` / 10_000). Labelled as an estimate —
+  (on-chain `margin_ratio_maintenance` / 10_000). Labelled as an estimate —
   cross-margin can lose more than the margin shown if the market gaps.
 - **Deploy:** GitHub Pages (static). No server, no keys, no backend.
 
@@ -66,13 +99,15 @@ and you are in. On a slow or expensive chain the same flow feels broken.
 
 ## Status & roadmap
 
-- [x] Live oracle prices (SOL / BTC / ETH-PERP, devnet)
-- [x] Deposit / withdraw USDC, market orders, positions + live P&L, one-tap close
+- [x] Live oracle prices (SOL / BTC / ETH-PERP, Drift mainnet)
+- [x] Paper trading: market orders (simulated fill), positions + live P&L, one-tap close, auto-liquidation, trade history
 - [x] Risk-first trade ticket (margin, max loss, est. liquidation price)
-- [ ] Mainnet (after audit-grade review of the flow — devnet only for the hackathon)
+- [x] Optional wallet connect (read-only mainnet balances + link-out to Drift for real trading)
+- [ ] Real on-chain execution inside the app (post-hackathon, after audit-grade review)
 - [ ] More markets, limit orders, take-profit / stop-loss
 
 ## Disclaimer
 
-Devnet only. All funds are test funds with no real value. This is a hackathon
-entry, not financial advice. Never trade with money you cannot afford to lose.
+Paper trading only. All paper funds are virtual and have no real value. Live
+prices are real (Drift mainnet). This is a hackathon entry, not financial
+advice. Never trade with money you cannot afford to lose.

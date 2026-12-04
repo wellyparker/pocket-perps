@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
-// Pocket Perps — Drift devnet trading terminal (mobile-first).
+// Pocket Perps — Drift mainnet live data + paper trading (mobile-first).
 export default defineConfig({
   plugins: [react()],
   // GitHub Pages serves the demo from /<repo>/ — base is set at build time via

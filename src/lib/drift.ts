@@ -1,29 +1,43 @@
-// Pocket Perps — Drift (devnet) integration.
-// SDK pinned to stable 2.156.0 (the `latest` beta 2.163.0-beta.13 fails to decode
-// devnet perp-market accounts — Union decode error in findAllMarketAndOracles).
-// All money here is devnet test money (mock USDC + devnet SOL), no real value.
+// Pocket Perps — Drift MAINNET live data, read-only.
+// Why this approach (read RESEARCH.md for the full story):
+// - Every devnet venue is dead: Drift devnet can't load its own spot markets
+//   (program uses an 808-byte SpotMarket struct, on-chain state is still 776),
+//   Adrena devnet has 0 pools / 0 custodies / 0 oracles, Zeta shut down May 2025.
+// - Drift MAINNET is live, but neither SDK 2.156.0-stable nor 2.163.0-beta.13 can
+//   Borsh-decode its perp-market accounts (the deployed program's layout differs
+//   from both SDKs' IDLs), and DriftClient.subscribe() 429s the public RPC.
+// - So we read mainnet LIGHT: 6 getAccountInfo calls per poll, no subscribe,
+//   no program-account scan, no decode of the full market struct:
+//     * perp-market PDA -> raw bytes: oracle pubkey @40, maintenance margin
+//       u32 LE @1140, name @1000, market index u16 @1160 (all verified live
+//       against mainnet on 4 Dec 2026: SOL 3%, BTC 2%, ETH 2%).
+//     * PythLazerClient (from @drift-labs/sdk) reads Drift's actual Pyth Lazer
+//       oracle account -> live price. Same oracle Drift itself uses.
+// - No writes, no wallet needed for prices. Trades in this app are PAPER trades
+//   (see lib/paper.ts) simulated at these live prices — stated honestly in the
+//   UI, README and video. Real execution is an optional link-out to drift.trade.
+import { Buffer } from 'buffer';
 import {
-  BN,
-  BulkAccountLoader,
-  DriftClient,
-  MarketType,
-  OrderType,
-  PositionDirection,
-  PRICE_PRECISION,
-  QUOTE_PRECISION,
-  BASE_PRECISION,
-  convertToNumber,
-  getMarketOrderParams,
   initialize,
+  PythLazerClient,
+  getPerpMarketPublicKeySync,
+  convertToNumber,
+  PRICE_PRECISION,
 } from '@drift-labs/sdk';
 import { Connection, PublicKey } from '@solana/web3.js';
 import { getAssociatedTokenAddress } from '@solana/spl-token';
 
-export const DEVNET_RPC = 'https://api.devnet.solana.com';
-export const USDC_DEVNET_MINT = new PublicKey('4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU');
-export const USDC_SPOT_MARKET_INDEX = 0;
+export const MAINNET_RPC = 'https://api.mainnet-beta.solana.com';
+export const USDC_MAINNET_MINT = new PublicKey('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
 
-// The three markets this app trades. Indices are stable on Drift devnet.
+// Perp-market account raw layout (mainnet, 1216 bytes incl. 8-byte discriminator).
+// Offsets verified live 4 Dec 2026 (oracle matches SDK config, market_index 0/1/2).
+const OFF_ORACLE = 40; // publicKey, 32 bytes
+const OFF_NAME = 1000; // [u8; 32] ASCII, e.g. "SOL-PERP"
+const OFF_MAINT_MARGIN = 1140; // u32 LE, MARGIN_PRECISION = 10000
+const OFF_MARKET_INDEX = 1160; // u16 LE
+
+// The three markets this app trades. Indices are stable on Drift mainnet.
 export const TRADE_MARKETS = [
   { index: 0, symbol: 'SOL', name: 'SOL-PERP', baseDecimals: 9 },
   { index: 1, symbol: 'BTC', name: 'BTC-PERP', baseDecimals: 9 },
@@ -34,155 +48,90 @@ export type MarketInfo = {
   index: number;
   symbol: string;
   name: string;
-  price: number; // oracle price, USD
-  maintMargin: number; // fraction, e.g. 0.05
+  price: number; // oracle price, USD (live, Drift mainnet Pyth Lazer oracle)
+  maintMargin: number; // fraction, e.g. 0.03
   active: boolean;
 };
 
-export type PositionInfo = {
-  marketIndex: number;
-  symbol: string;
-  direction: 'long' | 'short';
-  baseAmount: number; // in base units (e.g. SOL)
-  entryPrice: number;
-  markPrice: number;
-  unrealizedPnl: number; // USDC
-  liqPrice: number | null; // estimated, USD
-};
+// Program ID + oracle fallback, from the SDK's own mainnet-beta config.
+// Used only if the raw market-account parse fails for a market.
+let cachedProgramId: PublicKey | null = null;
+let cachedOracles: Map<number, PublicKey> | null = null;
 
-export type AccountInfo = {
-  hasAccount: boolean;
-  totalCollateral: number; // USDC
-  freeCollateral: number; // USDC
-  leverage: number; // e.g. 2.5
-  health: number; // 0..100 (100 = safest)
-  unrealizedPnl: number; // USDC
-  usdcBalance: number; // wallet USDC (devnet), USDC
-  solBalance: number; // wallet SOL (devnet)
-};
-
-// Minimal wallet interface (what the wallet-adapter gives us). DriftClient only
-// calls publicKey / signTransaction / signAllTransactions, so we pass the
-// adapter wallet straight through — do NOT wrap it in Anchor's `Wallet`
-// (that constructor expects a Keypair and would break adapter wallets).
-export type AdapterWallet = {
-  publicKey: PublicKey | null;
-  signTransaction: <T>(tx: T) => Promise<T>;
-  signAllTransactions: <T>(txs: T[]) => Promise<T[]>;
-};
-
-export async function createDriftClient(
-  connection: Connection,
-  wallet: AdapterWallet,
-): Promise<DriftClient> {
-  const sdkConfig = initialize({ env: 'devnet' });
-  const client = new DriftClient({
-    connection,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    wallet: wallet as any,
-    programID: new PublicKey(sdkConfig.DRIFT_PROGRAM_ID),
-    accountSubscription: {
-      type: 'polling',
-      accountLoader: new BulkAccountLoader(connection, 'confirmed', 1000),
-    },
-  });
-  await client.subscribe();
-  return client;
+function getProgramId(): PublicKey {
+  if (!cachedProgramId) {
+    const sdkConfig = initialize({ env: 'mainnet-beta' });
+    cachedProgramId = new PublicKey(sdkConfig.DRIFT_PROGRAM_ID);
+  }
+  return cachedProgramId;
 }
 
-export async function fetchMarkets(client: DriftClient): Promise<MarketInfo[]> {
-  const out: MarketInfo[] = [];
-  for (const tm of TRADE_MARKETS) {
+function getConfigOracle(marketIndex: number): PublicKey | null {
+  if (!cachedOracles) {
+    cachedOracles = new Map();
     try {
-      const oracle = client.getOracleDataForPerpMarket(tm.index);
-      const price = oracle && oracle.price ? convertToNumber(oracle.price, PRICE_PRECISION) : 0;
-      let maintMargin = 0.05;
-      let active = true;
-      try {
-        const acct = client.getPerpMarketAccount(tm.index);
-        if (acct) {
-          // marginRatioMaintenance is a plain number (raw, MARGIN_PRECISION=10000):
-          // 400 = 4% maintenance margin.
-          maintMargin = acct.marginRatioMaintenance / 10000;
-          active = 'active' in (acct.status as Record<string, unknown>);
-        }
-      } catch {
-        // keep defaults
+      const sdkConfig = initialize({ env: 'mainnet-beta' });
+      for (const m of sdkConfig.PERP_MARKETS as Array<{ marketIndex: number; oracle: PublicKey | string }>) {
+        cachedOracles.set(m.marketIndex, m.oracle instanceof PublicKey ? m.oracle : new PublicKey(m.oracle));
       }
-      out.push({ index: tm.index, symbol: tm.symbol, name: tm.name, price, maintMargin, active });
     } catch {
-      out.push({ index: tm.index, symbol: tm.symbol, name: tm.name, price: 0, maintMargin: 0.05, active: false });
+      // ignore — raw parse is the primary path
     }
   }
+  return cachedOracles.get(marketIndex) ?? null;
+}
+
+export async function fetchMarkets(connection: Connection): Promise<MarketInfo[]> {
+  const programId = getProgramId();
+  const lazer = new PythLazerClient(connection);
+  const out: MarketInfo[] = [];
+  for (const tm of TRADE_MARKETS) {
+    let price = 0;
+    let maintMargin = 0.05;
+    let active = false;
+    try {
+      const pda = getPerpMarketPublicKeySync(programId, tm.index);
+      const info = await connection.getAccountInfo(pda);
+      let oracle: PublicKey | null = null;
+      if (info && info.data && info.data.length >= OFF_MARKET_INDEX + 2) {
+        const data = Buffer.from(info.data);
+        const idx = data.readUInt16LE(OFF_MARKET_INDEX);
+        if (idx === tm.index) {
+          oracle = new PublicKey(data.subarray(OFF_ORACLE, OFF_ORACLE + 32));
+          const mm = data.readUInt32LE(OFF_MAINT_MARGIN);
+          if (mm > 0 && mm < 10000) maintMargin = mm / 10000;
+        }
+      }
+      if (!oracle) oracle = getConfigOracle(tm.index);
+      if (oracle) {
+        const oracleData = await lazer.getOraclePriceData(oracle);
+        price = convertToNumber(oracleData.price, PRICE_PRECISION);
+        active = price > 0;
+      }
+    } catch {
+      // transient RPC hiccup — next poll retries; keep last known values in UI
+    }
+    out.push({ index: tm.index, symbol: tm.symbol, name: tm.name, price, maintMargin, active });
+  }
   return out;
 }
 
-export async function fetchAccount(
+/** Read-only mainnet wallet balances (optional wallet section). No signing. */
+export async function fetchWalletBalances(
   connection: Connection,
-  client: DriftClient,
   walletPubkey: PublicKey,
-): Promise<AccountInfo> {
-  const empty: AccountInfo = {
-    hasAccount: false, totalCollateral: 0, freeCollateral: 0, leverage: 0,
-    health: 100, unrealizedPnl: 0, usdcBalance: 0, solBalance: 0,
-  };
-  // Wallet balances (devnet)
+): Promise<{ solBalance: number; usdcBalance: number }> {
+  let solBalance = 0;
+  let usdcBalance = 0;
   try {
-    empty.solBalance = (await connection.getBalance(walletPubkey)) / 1e9;
+    solBalance = (await connection.getBalance(walletPubkey)) / 1e9;
   } catch { /* ignore */ }
   try {
-    const ata = await getAssociatedTokenAddress(USDC_DEVNET_MINT, walletPubkey);
+    const ata = await getAssociatedTokenAddress(USDC_MAINNET_MINT, walletPubkey);
     const bal = await connection.getTokenAccountBalance(ata);
-    empty.usdcBalance = Number(bal.value.amount) / 1e6;
+    usdcBalance = Number(bal.value.amount) / 1e6;
   } catch { /* no ATA yet */ }
-
-  const user = client.getUser();
-  try {
-    await user.subscribe();
-  } catch {
-    return empty; // no Drift account yet
-  }
-  empty.hasAccount = true;
-  try { empty.totalCollateral = convertToNumber(user.getTotalCollateral(), QUOTE_PRECISION); } catch { /* ignore */ }
-  try { empty.freeCollateral = convertToNumber(user.getFreeCollateral(), QUOTE_PRECISION); } catch { /* ignore */ }
-  try { empty.leverage = convertToNumber(user.getLeverage(), new BN(10000)); } catch { /* ignore */ }
-  try { empty.health = user.getHealth(); } catch { /* ignore */ }
-  try { empty.unrealizedPnl = convertToNumber(user.getUnrealizedPNL(), QUOTE_PRECISION); } catch { /* ignore */ }
-  return empty;
-}
-
-export async function fetchPositions(
-  client: DriftClient,
-  markets: MarketInfo[],
-  accountLeverage: number,
-): Promise<PositionInfo[]> {
-  const user = client.getUser();
-  const out: PositionInfo[] = [];
-  for (const m of markets) {
-    let pos;
-    try { pos = user.getPerpPosition(m.index); } catch { continue; }
-    if (!pos) continue;
-    const baseAmount = convertToNumber(pos.baseAssetAmount, BASE_PRECISION);
-    if (baseAmount === 0) continue;
-    const entryPrice = pos.quoteEntryAmount && baseAmount !== 0
-      ? Math.abs(convertToNumber(pos.quoteEntryAmount, QUOTE_PRECISION) / baseAmount)
-      : m.price;
-    const direction: 'long' | 'short' = baseAmount > 0 ? 'long' : 'short';
-    // Per-position unrealized PnL
-    let pnl = 0;
-    try { pnl = convertToNumber(user.getUnrealizedPNL(true, m.index), QUOTE_PRECISION); } catch { /* ignore */ }
-    out.push({
-      marketIndex: m.index,
-      symbol: m.symbol,
-      direction,
-      baseAmount,
-      entryPrice,
-      markPrice: m.price,
-      unrealizedPnl: pnl,
-      liqPrice: estimateLiqPrice(m.price, direction, Math.max(1, accountLeverage), m.maintMargin),
-    });
-  }
-  return out;
+  return { solBalance, usdcBalance };
 }
 
 /** Estimated liquidation price (long: below entry, short: above entry). */
@@ -219,56 +168,6 @@ export function previewTrade(
     liqPrice: estimateLiqPrice(price, direction, leverage, maintMargin),
     baseAmount,
   };
-}
-
-export async function ensureAccountAndDeposit(
-  client: DriftClient,
-  walletPubkey: PublicKey,
-  amountUsdc: number,
-): Promise<string> {
-  const ata = await getAssociatedTokenAddress(USDC_DEVNET_MINT, walletPubkey);
-  const amount = new BN(Math.round(amountUsdc * 1e6)); // USDC has 6 decimals
-  const user = client.getUser();
-  let hasAccount = false;
-  try {
-    await user.subscribe();
-    hasAccount = true;
-  } catch { /* no account */ }
-  if (!hasAccount) {
-    // initializeUserAccountAndDepositCollateral returns [txSig, userAccountPubkey]
-    const [sig] = await client.initializeUserAccountAndDepositCollateral(amount, ata, USDC_SPOT_MARKET_INDEX);
-    return sig;
-  }
-  return client.deposit(amount, USDC_SPOT_MARKET_INDEX, ata);
-}
-
-export async function withdrawCollateral(
-  client: DriftClient,
-  walletPubkey: PublicKey,
-  amountUsdc: number,
-): Promise<string> {
-  const ata = await getAssociatedTokenAddress(USDC_DEVNET_MINT, walletPubkey);
-  const amount = new BN(Math.round(amountUsdc * 1e6));
-  return client.withdraw(amount, USDC_SPOT_MARKET_INDEX, ata);
-}
-
-export async function placeMarketOrder(
-  client: DriftClient,
-  marketIndex: number,
-  direction: 'long' | 'short',
-  baseAmount: number, // in base units, e.g. 0.1 SOL
-): Promise<string> {
-  const params = getMarketOrderParams({
-    marketIndex,
-    marketType: MarketType.PERP,
-    direction: direction === 'long' ? PositionDirection.LONG : PositionDirection.SHORT,
-    baseAssetAmount: new BN(Math.round(baseAmount * 1e9)),
-  });
-  return client.placePerpOrder(params);
-}
-
-export async function closePosition(client: DriftClient, marketIndex: number): Promise<string> {
-  return client.closePosition(marketIndex);
 }
 
 export function formatUsd(n: number, dp = 2): string {

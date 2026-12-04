@@ -1,8 +1,11 @@
 // Pocket Perps — trade Drift perpetuals from your phone. Risk shown first.
-// Solana devnet only. All money is test money (devnet SOL + mock USDC).
+// LIVE prices from Drift MAINNET (Pyth Lazer oracles, read-only, no wallet needed).
+// Trades are PAPER trades: simulated fills at the live price, tracked in local state.
+// No real money moves in this demo. Real execution is an optional link-out to
+// drift.trade for users who connect their own wallet.
 import './polyfills';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Connection, PublicKey } from '@solana/web3.js';
+import { PublicKey } from '@solana/web3.js';
 import {
   ConnectionProvider,
   WalletProvider,
@@ -13,25 +16,31 @@ import { WalletModalProvider, WalletMultiButton } from '@solana/wallet-adapter-r
 import { PhantomWalletAdapter } from '@solana/wallet-adapter-phantom';
 import { SolflareWalletAdapter } from '@solana/wallet-adapter-solflare';
 import '@solana/wallet-adapter-react-ui/styles.css';
-import type { DriftClient } from '@drift-labs/sdk';
 import {
-  DEVNET_RPC,
+  MAINNET_RPC,
   TRADE_MARKETS,
-  closePosition,
-  createDriftClient,
-  ensureAccountAndDeposit,
-  fetchAccount,
   fetchMarkets,
-  fetchPositions,
+  fetchWalletBalances,
   formatNum,
   formatUsd,
-  placeMarketOrder,
   previewTrade,
-  withdrawCollateral,
-  type AccountInfo,
   type MarketInfo,
-  type PositionInfo,
 } from './lib/drift';
+import {
+  closePaperPosition,
+  freshPaperAccount,
+  liquidatePaperPositions,
+  loadPaper,
+  openPaperPosition,
+  paperEquity,
+  paperLockedMargin,
+  paperPositionViews,
+  paperUnrealizedPnl,
+  savePaper,
+  topUpPaper,
+  type PaperAccount,
+  type PaperPositionView,
+} from './lib/paper';
 
 const SIZE_PRESETS = [10, 25, 50, 100];
 const LEV_PRESETS = [1, 2, 3, 5, 10];
@@ -42,14 +51,10 @@ function shortAddr(pk: PublicKey | null): string {
   return `${s.slice(0, 4)}…${s.slice(-4)}`;
 }
 
-function solscanTx(sig: string): string {
-  return `https://solscan.io/tx/${sig}?cluster=devnet`;
-}
-
 export default function App() {
   const wallets = useMemo(() => [new PhantomWalletAdapter(), new SolflareWalletAdapter()], []);
   return (
-    <ConnectionProvider endpoint={DEVNET_RPC}>
+    <ConnectionProvider endpoint={MAINNET_RPC}>
       <WalletProvider wallets={wallets} autoConnect>
         <WalletModalProvider>
           <Shell />
@@ -62,19 +67,18 @@ export default function App() {
 function Shell() {
   const { connection } = useConnection();
   const wallet = useWallet();
-  const [client, setClient] = useState<DriftClient | null>(null);
-  const [clientErr, setClientErr] = useState('');
   const [markets, setMarkets] = useState<MarketInfo[]>([]);
-  const [account, setAccount] = useState<AccountInfo | null>(null);
-  const [positions, setPositions] = useState<PositionInfo[]>([]);
+  const [marketsErr, setMarketsErr] = useState('');
+  const [paper, setPaper] = useState<PaperAccount>(() => loadPaper());
   const [selected, setSelected] = useState(0);
   const [direction, setDirection] = useState<'long' | 'short'>('long');
   const [sizeUsd, setSizeUsd] = useState(25);
   const [leverage, setLeverage] = useState(3);
   const [busy, setBusy] = useState('');
-  const [toast, setToast] = useState<{ msg: string; sig?: string } | null>(null);
-  const [depositAmt, setDepositAmt] = useState('10');
-  const [showAccount, setShowAccount] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [showPaper, setShowPaper] = useState(false);
+  const [showWallet, setShowWallet] = useState(false);
+  const [walletBal, setWalletBal] = useState<{ solBalance: number; usdcBalance: number } | null>(null);
   const refreshTimer = useRef<number | undefined>(undefined);
 
   const selectedMarket = markets.find((m) => m.index === selected) ?? markets[0];
@@ -83,146 +87,104 @@ function Shell() {
     return previewTrade(selectedMarket.price, sizeUsd, leverage, direction, selectedMarket.maintMargin);
   }, [selectedMarket, sizeUsd, leverage, direction]);
 
-  const showToast = useCallback((msg: string, sig?: string) => {
-    setToast({ msg, sig });
-    window.setTimeout(() => setToast(null), 12000);
+  const positionViews: PaperPositionView[] = useMemo(
+    () => paperPositionViews(paper, markets),
+    [paper, markets],
+  );
+  const equity = useMemo(() => paperEquity(paper, markets), [paper, markets]);
+  const lockedMargin = useMemo(() => paperLockedMargin(paper), [paper]);
+  const unrealizedPnl = useMemo(() => paperUnrealizedPnl(paper, markets), [paper, markets]);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast(null), 8000);
   }, []);
 
-  // Create Drift client when wallet connects.
-  useEffect(() => {
-    let cancelled = false;
-    setClient(null);
-    setAccount(null);
-    setPositions([]);
-    setClientErr('');
-    if (!wallet.connected || !wallet.publicKey || !wallet.signTransaction) return;
-    (async () => {
-      try {
-        const c = await createDriftClient(connection, {
-          publicKey: wallet.publicKey,
-          signTransaction: wallet.signTransaction as <T>(tx: T) => Promise<T>,
-          signAllTransactions: wallet.signAllTransactions as <T>(txs: T[]) => Promise<T[]>,
-        });
-        if (!cancelled) setClient(c);
-      } catch (e) {
-        if (!cancelled) setClientErr(e instanceof Error ? e.message : String(e));
-      }
-    })();
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wallet.connected, wallet.publicKey]);
+  // Persist paper account.
+  useEffect(() => { savePaper(paper); }, [paper]);
 
-  // Poll markets + account + positions (pause when tab hidden).
+  const paperRef = useRef(paper);
+  paperRef.current = paper;
+
+  // Poll live mainnet prices (no wallet needed) + auto-liquidate breached positions.
   const refresh = useCallback(async () => {
     if (document.hidden) return;
-    if (!client) {
-      // Still fetch public market prices even without a wallet, via a temp client.
-      return;
-    }
     try {
-      const [ms, acc] = await Promise.all([
-        fetchMarkets(client),
-        wallet.publicKey ? fetchAccount(connection, client, wallet.publicKey) : Promise.resolve(null),
-      ]);
+      const ms = await fetchMarkets(connection);
       setMarkets(ms);
-      if (acc) {
-        setAccount(acc);
-        const ps = await fetchPositions(client, ms, Math.max(1, acc.leverage || 1));
-        setPositions(ps);
+      setMarketsErr('');
+      const { account, liquidated } = liquidatePaperPositions(paperRef.current, ms);
+      if (liquidated.length > 0) {
+        setPaper(account);
+        for (const t of liquidated) {
+          showToast(`Liquidated: ${t.symbol} ${t.direction} — lost ${formatUsd(-t.pnl)} margin.`);
+        }
       }
     } catch {
-      // transient RPC hiccup — next poll retries
+      setMarketsErr('Could not reach Solana mainnet — retrying…');
     }
-  }, [client, connection, wallet.publicKey]);
-
-  // Public price polling without a wallet: use a lightweight read-only client.
-  const refreshPublic = useCallback(async () => {
-    if (document.hidden || client) return;
-    try {
-      const { DriftClient: DC, initialize, BulkAccountLoader } = await import('@drift-labs/sdk');
-      const sdkConfig = initialize({ env: 'devnet' });
-      const tmp = new DC({
-        connection,
-        wallet: { publicKey: PublicKey.default } as never,
-        programID: new PublicKey(sdkConfig.DRIFT_PROGRAM_ID),
-        accountSubscription: { type: 'polling', accountLoader: new BulkAccountLoader(connection, 'confirmed', 1000) },
-      });
-      await tmp.subscribe();
-      setMarkets(await fetchMarkets(tmp));
-      await tmp.unsubscribe();
-    } catch {
-      // ignore — retry next tick
-    }
-  }, [client, connection]);
+  }, [connection, showToast]);
 
   useEffect(() => {
-    refreshPublic();
     refresh();
-    refreshTimer.current = window.setInterval(() => { refresh(); refreshPublic(); }, 15000);
+    refreshTimer.current = window.setInterval(refresh, 15000);
     return () => window.clearInterval(refreshTimer.current);
-  }, [refresh, refreshPublic]);
+  }, [refresh]);
 
-  const doDeposit = async () => {
-    if (!client || !wallet.publicKey) return;
-    const amt = Number(depositAmt);
-    if (!amt || amt <= 0) { showToast('Enter an amount above 0.'); return; }
-    setBusy('deposit');
-    try {
-      const sig = await ensureAccountAndDeposit(client, wallet.publicKey, amt);
-      showToast(`Deposited ${formatUsd(amt)} USDC into Drift.`, sig);
-      await refresh();
-    } catch (e) {
-      showToast(`Deposit failed: ${e instanceof Error ? e.message : String(e)}`);
-    } finally { setBusy(''); }
-  };
+  // Optional wallet: read-only mainnet balances when connected.
+  useEffect(() => {
+    let cancelled = false;
+    setWalletBal(null);
+    if (!wallet.connected || !wallet.publicKey) return;
+    (async () => {
+      const bal = await fetchWalletBalances(connection, wallet.publicKey as PublicKey);
+      if (!cancelled) setWalletBal(bal);
+    })();
+    return () => { cancelled = true; };
+  }, [wallet.connected, wallet.publicKey, connection]);
 
-  const doWithdraw = async () => {
-    if (!client || !wallet.publicKey || !account) return;
-    const amt = account.freeCollateral;
-    if (amt <= 0) { showToast('Nothing free to withdraw.'); return; }
-    setBusy('withdraw');
-    try {
-      const sig = await withdrawCollateral(client, wallet.publicKey, Math.floor(amt * 100) / 100);
-      showToast(`Withdrew ${formatUsd(amt)} USDC.`, sig);
-      await refresh();
-    } catch (e) {
-      showToast(`Withdraw failed: ${e instanceof Error ? e.message : String(e)}`);
-    } finally { setBusy(''); }
-  };
-
-  const doTrade = async () => {
-    if (!client || !selectedMarket || !preview || preview.baseAmount <= 0) return;
-    if (!account?.hasAccount) { showToast('Deposit USDC first (see Account).'); setShowAccount(true); return; }
-    if (preview.margin > (account?.freeCollateral ?? 0)) {
-      showToast(`Need ${formatUsd(preview.margin)} margin — you have ${formatUsd(account?.freeCollateral ?? 0)} free. Deposit more or lower size/leverage.`);
-      return;
-    }
+  const doTrade = () => {
+    if (!selectedMarket || !preview || preview.baseAmount <= 0) return;
     setBusy('trade');
     try {
-      const sig = await placeMarketOrder(client, selectedMarket.index, direction, preview.baseAmount);
-      showToast(`${direction === 'long' ? 'Long' : 'Short'} ${formatNum(preview.baseAmount, 4)} ${selectedMarket.symbol} @ ~${formatUsd(selectedMarket.price)} — filled on Drift devnet.`, sig);
-      await refresh();
-    } catch (e) {
-      showToast(`Trade failed: ${e instanceof Error ? e.message : String(e)}`);
+      const { account, position, error } = openPaperPosition(paper, selectedMarket, direction, sizeUsd, leverage);
+      if (error) { showToast(error); return; }
+      setPaper(account);
+      if (position) {
+        showToast(
+          `Paper ${direction} ${formatNum(position.baseAmount, 4)} ${selectedMarket.symbol} @ ${formatUsd(position.entryPrice)} — simulated fill at the live price. No real money moved.`,
+        );
+      }
     } finally { setBusy(''); }
   };
 
-  const doClose = async (m: PositionInfo) => {
-    if (!client) return;
-    setBusy(`close-${m.marketIndex}`);
+  const doClose = (p: PaperPositionView) => {
+    setBusy(`close-${p.id}`);
     try {
-      const sig = await closePosition(client, m.marketIndex);
-      showToast(`Closed ${m.symbol} ${m.direction}.`, sig);
-      await refresh();
-    } catch (e) {
-      showToast(`Close failed: ${e instanceof Error ? e.message : String(e)}`);
+      const { account, trade } = closePaperPosition(paper, p.id, p.markPrice);
+      setPaper(account);
+      if (trade) {
+        showToast(
+          `Closed ${trade.symbol} ${trade.direction} @ ${formatUsd(trade.exitPrice)} — realized P&L ${trade.pnl >= 0 ? '+' : ''}${formatUsd(trade.pnl)} (paper).`,
+        );
+      }
     } finally { setBusy(''); }
   };
 
-  const copyAddr = async () => {
-    if (!wallet.publicKey) return;
-    try { await navigator.clipboard.writeText(wallet.publicKey.toBase58()); showToast('Wallet address copied.'); } catch { /* ignore */ }
+  const doTopUp = () => {
+    setPaper((prev) => topUpPaper(prev));
+    showToast('Added $1,000 paper funds (virtual — no real money).');
   };
+
+  const doReset = () => {
+    if (!window.confirm('Reset the paper account? Positions and history are cleared, balance goes back to $1,000 virtual.')) return;
+    setPaper(freshPaperAccount());
+    showToast('Paper account reset to $1,000 virtual.');
+  };
+
+  const driftTradeUrl = selectedMarket
+    ? `https://drift.trade/?market=${selectedMarket.symbol}-PERP`
+    : 'https://drift.trade/';
 
   return (
     <div className="mx-auto flex min-h-full w-full max-w-md flex-col bg-zinc-950 px-4 pb-10 text-zinc-50">
@@ -230,26 +192,28 @@ function Shell() {
       <header className="flex items-center justify-between pt-4">
         <div>
           <h1 className="text-xl font-black tracking-tight">Pocket Perps</h1>
-          <p className="text-[11px] text-zinc-400">Drift perps, made for your phone · <span className="text-emerald-400">Devnet</span> · test money only</p>
+          <p className="text-[11px] text-zinc-400">
+            Drift perps, made for your phone · <span className="text-emerald-400">Mainnet · live prices</span> ·{' '}
+            <span className="font-bold text-amber-400">PAPER TRADING</span>
+          </p>
         </div>
         <WalletMultiButton className="!rounded-xl !bg-zinc-800 !text-sm" />
       </header>
 
-      {!wallet.connected && (
-        <div className="mt-4 rounded-2xl border border-zinc-800 bg-zinc-900 p-4 text-sm text-zinc-300">
-          Connect a wallet (Phantom / Solflare, switched to <b className="text-zinc-100">Devnet</b>) to trade.
-          Prices below are live from Drift devnet — no wallet needed to look.
-        </div>
-      )}
-      {clientErr && (
-        <div className="mt-4 rounded-2xl border border-red-900 bg-red-950 p-4 text-sm text-red-200">
-          Could not start Drift client: {clientErr}
-        </div>
+      {/* What this is */}
+      <div className="mt-4 rounded-2xl border border-amber-900/60 bg-amber-950/40 p-4 text-sm text-amber-100/90">
+        <b>Paper trading on live prices.</b> Prices stream from Drift mainnet (Pyth Lazer oracles).
+        Trades fill instantly at the live price and are tracked here — <b>simulated, no real money
+        moves, no on-chain transaction.</b> No wallet needed to try it. Connect a wallet below
+        only to see your own mainnet balances, or to trade for real on Drift.
+      </div>
+      {marketsErr && (
+        <div className="mt-4 rounded-2xl border border-red-900 bg-red-950 p-4 text-sm text-red-200">{marketsErr}</div>
       )}
 
       {/* Markets */}
       <section className="mt-4">
-        <h2 className="text-xs font-bold uppercase tracking-wider text-zinc-400">Markets — live</h2>
+        <h2 className="text-xs font-bold uppercase tracking-wider text-zinc-400">Markets — live from Drift mainnet</h2>
         <div className="mt-2 grid grid-cols-3 gap-2">
           {TRADE_MARKETS.map((tm) => {
             const m = markets.find((x) => x.index === tm.index);
@@ -264,7 +228,7 @@ function Shell() {
                 <div className="mt-1 text-base font-black tabular-nums">
                   {m && m.price > 0 ? formatUsd(m.price, m.price < 100 ? 2 : 0) : '…'}
                 </div>
-                <div className="text-[10px] text-zinc-400">{m?.active === false ? 'paused' : 'oracle · devnet'}</div>
+                <div className="text-[10px] text-zinc-400">{m?.active === false ? 'loading…' : 'oracle · mainnet'}</div>
               </button>
             );
           })}
@@ -275,7 +239,7 @@ function Shell() {
       {selectedMarket && (
         <section className="mt-4 rounded-3xl border border-zinc-800 bg-zinc-900 p-4">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-bold">Trade {selectedMarket.symbol}-PERP</h2>
+            <h2 className="text-sm font-bold">Paper trade {selectedMarket.symbol}-PERP</h2>
             <span className="text-lg font-black tabular-nums">{selectedMarket.price > 0 ? formatUsd(selectedMarket.price) : '…'}</span>
           </div>
 
@@ -311,39 +275,41 @@ function Shell() {
           {/* Risk first */}
           {preview && (
             <div className="mt-4 rounded-2xl bg-zinc-950 p-3 text-sm">
-              <div className="flex justify-between"><span className="text-zinc-400">Entry (mark)</span><b className="tabular-nums">{formatUsd(selectedMarket.price)}</b></div>
+              <div className="flex justify-between"><span className="text-zinc-400">Entry (live mark)</span><b className="tabular-nums">{formatUsd(selectedMarket.price)}</b></div>
               <div className="mt-1 flex justify-between"><span className="text-zinc-400">Size</span><b className="tabular-nums">{formatNum(preview.baseAmount, 4)} {selectedMarket.symbol} · {formatUsd(preview.notional)}</b></div>
               <div className="mt-1 flex justify-between"><span className="text-zinc-400">Margin required</span><b className="tabular-nums">{formatUsd(preview.margin)}</b></div>
               <div className="mt-1 flex justify-between"><span className="text-rose-300">Max loss (your margin)</span><b className="tabular-nums text-rose-300">{formatUsd(preview.maxLoss)}</b></div>
               <div className="mt-1 flex justify-between"><span className="text-zinc-400">Est. liquidation price</span><b className="tabular-nums">{preview.liqPrice ? formatUsd(preview.liqPrice) : '—'}</b></div>
               <p className="mt-2 text-[11px] leading-snug text-zinc-500">
-                Cross-margin: in the worst case you can lose more than the margin shown if the market gaps.
-                Liquidation price is an estimate from maintenance margin.
+                Simulated fill at the live price — no real money moves. Cross-margin: in the worst
+                case you can lose more than the margin shown if the market gaps. Liquidation price
+                is an estimate from maintenance margin ({(selectedMarket.maintMargin * 100).toFixed(0)}%).
               </p>
             </div>
           )}
 
           <button
             onClick={doTrade}
-            disabled={busy === 'trade' || !wallet.connected || !client || !preview}
+            disabled={busy === 'trade' || !preview}
             className={`btn mt-4 ${direction === 'long' ? 'bg-emerald-500 text-zinc-950' : 'bg-rose-500 text-white'}`}
           >
-            {busy === 'trade' ? 'Placing order…' : !wallet.connected ? 'Connect wallet to trade' : `${direction === 'long' ? 'Long' : 'Short'} ${selectedMarket.symbol} · ${formatUsd(sizeUsd)} @ ${leverage}x`}
+            {busy === 'trade' ? 'Filling…' : `Paper ${direction === 'long' ? 'Long' : 'Short'} ${selectedMarket.symbol} · ${formatUsd(sizeUsd)} @ ${leverage}x`}
           </button>
+          <p className="mt-2 text-center text-[11px] text-zinc-500">
+            Paper trade — simulated at the live price. Your paper cash: {formatUsd(paper.cash)}
+          </p>
         </section>
       )}
 
       {/* Positions */}
       <section className="mt-4">
-        <h2 className="text-xs font-bold uppercase tracking-wider text-zinc-400">Positions</h2>
-        {!wallet.connected ? (
-          <p className="mt-2 text-sm text-zinc-500">Connect a wallet to see positions.</p>
-        ) : positions.length === 0 ? (
-          <p className="mt-2 text-sm text-zinc-500">No open positions. Your first trade shows up here with live P&amp;L.</p>
+        <h2 className="text-xs font-bold uppercase tracking-wider text-zinc-400">Paper positions</h2>
+        {positionViews.length === 0 ? (
+          <p className="mt-2 text-sm text-zinc-500">No open paper positions. Your first trade shows up here with live P&amp;L.</p>
         ) : (
           <div className="mt-2 space-y-2">
-            {positions.map((p) => (
-              <div key={p.marketIndex} className="rounded-2xl border border-zinc-800 bg-zinc-900 p-3">
+            {positionViews.map((p) => (
+              <div key={p.id} className="rounded-2xl border border-zinc-800 bg-zinc-900 p-3">
                 <div className="flex items-center justify-between">
                   <b>{p.symbol}-PERP · <span className={p.direction === 'long' ? 'text-emerald-400' : 'text-rose-400'}>{p.direction.toUpperCase()}</span></b>
                   <b className={`tabular-nums ${p.unrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
@@ -355,13 +321,16 @@ function Shell() {
                   <div>Entry<br /><b className="text-zinc-100 tabular-nums">{formatUsd(p.entryPrice)}</b></div>
                   <div>Mark<br /><b className="text-zinc-100 tabular-nums">{formatUsd(p.markPrice)}</b></div>
                 </div>
-                <div className="mt-1 text-xs text-zinc-400">Est. liq. <b className="text-zinc-100 tabular-nums">{p.liqPrice ? formatUsd(p.liqPrice) : '—'}</b></div>
+                <div className="mt-1 text-xs text-zinc-400">
+                  Margin <b className="text-zinc-100 tabular-nums">{formatUsd(p.margin)}</b> · {p.leverage}x · Est. liq.{' '}
+                  <b className="text-zinc-100 tabular-nums">{p.liqPrice ? formatUsd(p.liqPrice) : '—'}</b>
+                </div>
                 <button
                   onClick={() => doClose(p)}
-                  disabled={busy === `close-${p.marketIndex}`}
+                  disabled={busy === `close-${p.id}`}
                   className="btn mt-3 !bg-zinc-800 !py-3 text-sm"
                 >
-                  {busy === `close-${p.marketIndex}` ? 'Closing…' : `Close ${p.symbol} position`}
+                  {busy === `close-${p.id}` ? 'Closing…' : `Close ${p.symbol} position`}
                 </button>
               </div>
             ))}
@@ -369,87 +338,108 @@ function Shell() {
         )}
       </section>
 
-      {/* Account */}
+      {/* Paper account */}
       <section className="mt-4 rounded-3xl border border-zinc-800 bg-zinc-900 p-4">
-        <button onClick={() => setShowAccount((v) => !v)} className="flex w-full items-center justify-between text-left">
-          <h2 className="text-sm font-bold">Account &amp; funds</h2>
-          <span className="text-zinc-400">{showAccount ? '▲' : '▼'}</span>
+        <button onClick={() => setShowPaper((v) => !v)} className="flex w-full items-center justify-between text-left">
+          <h2 className="text-sm font-bold">Paper account</h2>
+          <span className="text-zinc-400">{showPaper ? '▲' : '▼'}</span>
         </button>
-        {wallet.connected && account && (
-          <div className="mt-2 grid grid-cols-3 gap-2 text-center text-sm">
-            <div className="rounded-xl bg-zinc-950 p-2"><div className="text-[10px] text-zinc-400">Collateral</div><b className="tabular-nums">{formatUsd(account.totalCollateral)}</b></div>
-            <div className="rounded-xl bg-zinc-950 p-2"><div className="text-[10px] text-zinc-400">Free</div><b className="tabular-nums">{formatUsd(account.freeCollateral)}</b></div>
-            <div className="rounded-xl bg-zinc-950 p-2"><div className="text-[10px] text-zinc-400">Health</div><b className="tabular-nums">{account.health}%</b></div>
+        <div className="mt-2 grid grid-cols-3 gap-2 text-center text-sm">
+          <div className="rounded-xl bg-zinc-950 p-2"><div className="text-[10px] text-zinc-400">Cash (paper)</div><b className="tabular-nums">{formatUsd(paper.cash)}</b></div>
+          <div className="rounded-xl bg-zinc-950 p-2"><div className="text-[10px] text-zinc-400">Locked margin</div><b className="tabular-nums">{formatUsd(lockedMargin)}</b></div>
+          <div className="rounded-xl bg-zinc-950 p-2"><div className="text-[10px] text-zinc-400">Equity</div><b className="tabular-nums">{formatUsd(equity)}</b></div>
+        </div>
+        <div className="mt-2 flex justify-between text-sm text-zinc-400">
+          <span>Unrealized P&amp;L</span>
+          <b className={`tabular-nums ${unrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+            {unrealizedPnl >= 0 ? '+' : ''}{formatUsd(unrealizedPnl)}
+          </b>
+        </div>
+        {showPaper && (
+          <div className="mt-3 text-sm">
+            <div className="flex gap-2">
+              <button onClick={doTopUp} className="btn !w-auto flex-1 !bg-emerald-500 !text-zinc-950">+ $1,000 paper funds</button>
+              <button onClick={doReset} className="btn !w-auto flex-1 !bg-zinc-800">Reset account</button>
+            </div>
+            <p className="mt-2 text-[11px] leading-snug text-zinc-500">
+              Paper funds are virtual — topping up costs nothing and moves no real money.
+              Positions auto-liquidate at their estimated liquidation price.
+            </p>
+            <h3 className="mt-4 text-xs font-bold uppercase tracking-wider text-zinc-400">Trade history</h3>
+            {paper.trades.length === 0 ? (
+              <p className="mt-1 text-xs text-zinc-500">No closed trades yet.</p>
+            ) : (
+              <div className="mt-2 space-y-1.5">
+                {paper.trades.slice(0, 8).map((t) => (
+                  <div key={t.id} className="flex items-center justify-between rounded-xl bg-zinc-950 px-3 py-2 text-xs">
+                    <span>
+                      <b>{t.symbol}</b> {t.direction.toUpperCase()} · {formatNum(Math.abs(t.baseAmount), 4)} @ {formatUsd(t.entryPrice)} → {formatUsd(t.exitPrice)}
+                      {t.liquidated && <span className="ml-1 rounded bg-rose-900 px-1.5 py-0.5 text-[10px] font-bold text-rose-200">LIQUIDATED</span>}
+                    </span>
+                    <b className={`tabular-nums ${t.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      {t.pnl >= 0 ? '+' : ''}{formatUsd(t.pnl)}
+                    </b>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
-        {showAccount && (
-          <div className="mt-3 text-sm">
-            <div className="flex justify-between text-zinc-400">
-              <span>Wallet SOL (devnet)</span><b className="text-zinc-100 tabular-nums">{account ? formatNum(account.solBalance, 4) : '—'}</b>
-            </div>
-            <div className="mt-1 flex justify-between text-zinc-400">
-              <span>Wallet USDC (devnet)</span><b className="text-zinc-100 tabular-nums">{account ? formatUsd(account.usdcBalance) : '—'}</b>
-            </div>
-            <div className="mt-1 flex justify-between text-zinc-400">
-              <span>Leverage</span><b className="text-zinc-100 tabular-nums">{account ? `${formatNum(account.leverage, 2)}x` : '—'}</b>
-            </div>
-            <div className="mt-1 flex justify-between text-zinc-400">
-              <span>Unrealized P&amp;L</span>
-              <b className={`tabular-nums ${(account?.unrealizedPnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                {account ? formatUsd(account.unrealizedPnl) : '—'}
-              </b>
-            </div>
+      </section>
 
-            <div className="mt-3 flex gap-2">
-              <input
-                value={depositAmt}
-                onChange={(e) => setDepositAmt(e.target.value.replace(/[^0-9.]/g, ''))}
-                inputMode="decimal"
-                className="w-24 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-3 text-center font-bold"
-                aria-label="Deposit amount in USDC"
-              />
-              <button onClick={doDeposit} disabled={busy === 'deposit' || !wallet.connected} className="btn !w-auto flex-1 !bg-emerald-500 !text-zinc-950">
-                {busy === 'deposit' ? 'Depositing…' : 'Deposit USDC'}
-              </button>
-            </div>
-            <button onClick={doWithdraw} disabled={busy === 'withdraw' || !account?.hasAccount} className="btn mt-2 !bg-zinc-800">
-              {busy === 'withdraw' ? 'Withdrawing…' : 'Withdraw free collateral'}
-            </button>
-
-            <div className="mt-4 rounded-2xl bg-zinc-950 p-3">
-              <b className="text-xs uppercase tracking-wider text-zinc-400">Get free test funds</b>
-              <p className="mt-1 text-xs leading-snug text-zinc-400">
-                Devnet money has no real value. Claim SOL, then USDC, then deposit above.
+      {/* Wallet — optional */}
+      <section className="mt-4 rounded-3xl border border-zinc-800 bg-zinc-900 p-4">
+        <button onClick={() => setShowWallet((v) => !v)} className="flex w-full items-center justify-between text-left">
+          <h2 className="text-sm font-bold">Wallet — optional</h2>
+          <span className="text-zinc-400">{showWallet ? '▲' : '▼'}</span>
+        </button>
+        {showWallet && (
+          <div className="mt-2 text-sm">
+            {!wallet.connected ? (
+              <p className="text-zinc-400">
+                Connecting a wallet is <b className="text-zinc-100">optional</b> — paper trading works
+                without one. Connect only to see your own mainnet balances, or to trade for real on Drift.
               </p>
-              <div className="mt-2 flex gap-2">
-                <a className="flex-1 rounded-xl bg-zinc-800 py-2.5 text-center text-sm font-bold" href="https://faucet.solana.com" target="_blank" rel="noreferrer">1 · SOL faucet</a>
-                <a className="flex-1 rounded-xl bg-zinc-800 py-2.5 text-center text-sm font-bold" href="https://faucet.circle.com" target="_blank" rel="noreferrer">2 · USDC faucet</a>
+            ) : (
+              <div>
+                <div className="flex justify-between text-zinc-400">
+                  <span>Connected</span><b className="text-zinc-100">{shortAddr(wallet.publicKey)}</b>
+                </div>
+                <div className="mt-1 flex justify-between text-zinc-400">
+                  <span>SOL (mainnet)</span><b className="text-zinc-100 tabular-nums">{walletBal ? formatNum(walletBal.solBalance, 4) : '…'}</b>
+                </div>
+                <div className="mt-1 flex justify-between text-zinc-400">
+                  <span>USDC (mainnet)</span><b className="text-zinc-100 tabular-nums">{walletBal ? formatUsd(walletBal.usdcBalance) : '…'}</b>
+                </div>
+                <a
+                  href={driftTradeUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn mt-3 block !bg-emerald-500 text-center !text-zinc-950"
+                >
+                  Trade for real on Drift ↗
+                </a>
+                <p className="mt-2 text-[11px] leading-snug text-zinc-500">
+                  Real trading happens on drift.trade with your own wallet and your own funds.
+                  Pocket Perps never touches your funds — paper trades here are only a simulation.
+                </p>
               </div>
-              {wallet.publicKey && (
-                <button onClick={copyAddr} className="mt-2 w-full rounded-xl border border-zinc-700 py-2 text-xs text-zinc-300">
-                  Copy my address: {shortAddr(wallet.publicKey)} (paste it in the faucets)
-                </button>
-              )}
-            </div>
+            )}
           </div>
         )}
       </section>
 
       <footer className="mt-6 text-center text-[11px] leading-snug text-zinc-500">
         Pocket Perps — Solana Perps &amp; Prediction Markets hackathon entry.<br />
-        Built on Drift (devnet). Prices are live oracle prices from Drift devnet.<br />
-        Test money only — nothing here has real value.
+        Live prices from Drift mainnet (Pyth Lazer oracles). Trades are simulated paper trades
+        at live prices — no real money moves in this demo.<br />
+        Not financial advice. Never trade with money you cannot afford to lose.
       </footer>
 
       {/* Toast */}
       {toast && (
         <div className="fixed inset-x-4 bottom-4 z-50 rounded-2xl border border-zinc-700 bg-zinc-900 p-3 text-sm shadow-2xl">
-          <div>{toast.msg}</div>
-          {toast.sig && (
-            <a href={solscanTx(toast.sig)} target="_blank" rel="noreferrer" className="mt-1 block text-xs text-emerald-400 underline">
-              View transaction on Solscan (devnet) ↗
-            </a>
-          )}
+          {toast}
         </div>
       )}
     </div>
