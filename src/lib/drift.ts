@@ -82,7 +82,8 @@ async function readMarkets(connection: Connection): Promise<MarketInfo[]> {
   const programId = getProgramId();
   const lazer = new PythLazerClient(connection);
   const out: MarketInfo[] = [];
-  for (const tm of TRADE_MARKETS) {
+  for (let i = 0; i < TRADE_MARKETS.length; i++) {
+    const tm = TRADE_MARKETS[i];
     let price = 0;
     let maintMargin = 0.05;
     let active = false;
@@ -105,8 +106,13 @@ async function readMarkets(connection: Connection): Promise<MarketInfo[]> {
         price = convertToNumber(oracleData.price, PRICE_PRECISION);
         active = price > 0;
       }
-    } catch {
-      // transient RPC hiccup — next poll retries; keep last known values in UI
+    } catch (e) {
+      // Fail fast on the first market: a dead/rate-limited endpoint (403/429)
+      // will fail every market the same way — abort the endpoint at once so
+      // the fallback chain moves on instead of burning 3 failed requests.
+      // Later markets keep the per-market catch (one bad market must not
+      // kill the whole read).
+      if (i === 0) throw e;
     }
     out.push({ index: tm.index, symbol: tm.symbol, name: tm.name, price, maintMargin, active });
   }
