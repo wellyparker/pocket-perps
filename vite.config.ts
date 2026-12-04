@@ -14,6 +14,12 @@ export default defineConfig({
   resolve: {
     alias: {
       buffer: 'buffer',
+      // node-cache (used by @drift-labs/sdk) does require('events') and extends
+      // events.EventEmitter. Vite does not polyfill Node built-ins for the
+      // browser build, so resolve 'events' to the npm polyfill explicitly.
+      // Without this the app crashes at startup: "Class extends value
+      // undefined is not a constructor or null".
+      events: 'events',
     },
   },
   optimizeDeps: {
